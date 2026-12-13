@@ -208,6 +208,105 @@ précédente.
 - même scénario écran éteint / app en arrière-plan, une fois le service en
   place.
 
+## Alerte vocale (mot d'urgence / mot d'arrêt) — chantier différé, après le ForegroundService
+
+Demande utilisateur (13/12/2026) : on ouvre Marsel, on active « Alerte
+vocale », on ferme l'app ; le service de premier plan écoute en continu.
+Dès que le **mot d'urgence** est entendu (écran éteint, téléphone
+verrouillé), l'alerte part **exactement comme un appui de 5 s sur S**. Un
+second **mot d'arrêt** termine l'alerte ; l'arrêt manuel existant
+(« Terminer l'alerte » + confirmation) reste disponible.
+
+Analyse : **faisable** écran éteint / app fermée, **impossible téléphone
+éteint** (hors tension). Dépend du chantier ForegroundService
+(branche `test/foreground`) : à démarrer une fois celui-ci validé.
+
+### Prérequis bloquants
+1. **Porter le déclenchement de l'alerte en natif.** `activateEmergency()`,
+   `routeEmergency()` et `deactivateEmergency()` sont en JS (WebView) :
+   app fermée, rien ne les exécute, et le service ne peut pas rouvrir
+   l'Activity (restriction Android 10+ sur les lancements d'écran depuis
+   l'arrière-plan). Réécrire en Kotlin : construction du paquet E (vraie
+   position uniquement, jamais de valeur par défaut), SMS aux proches,
+   diffusion réseau Marsel, notifications, fin d'alerte. Les réglages
+   Shield (`flash`, `audio`) vivent dans `localStorage` (`marsel_settings`)
+   → les recopier côté natif. Quand l'UI est ouverte, elle doit refléter
+   l'alerte déclenchée en natif (pas de double alerte).
+2. **Micro démarrable uniquement app au premier plan** (Android 14+,
+   « while-in-use ») : l'écoute ne s'active que depuis l'app ouverte.
+   - pas de redémarrage automatique après reboot (BOOT_COMPLETED interdit
+     pour le type `microphone`) → notification « Ouvre Marsel pour
+     réactiver l'alerte vocale » ;
+   - si Android tue le service, la relance START_STICKY ne peut pas
+     reprendre le micro → prévenir l'utilisateur, jamais d'arrêt silencieux ;
+   - démarrer l'écoute avec les types `microphone|location|connectedDevice`
+     (si permission localisation) pour que l'alerte vocale ait le GPS écran
+     éteint — **à vérifier sur appareil réel (Android 14/15)**.
+3. **Une seule capture micro partagée** : un `AudioRecord` unique alimente
+   la détection ET le fichier d'enregistrement d'alerte (aujourd'hui
+   `MediaRecorder`), sinon l'enregistrement coupe la détection du mot
+   d'arrêt (une seule capture active à la fois sur Android).
+
+### Moteur de reconnaissance (recommandation)
+- **Vosk** (Apache 2.0, hors ligne, modèle français small ~40 Mo) en mode
+  grammaire restreinte : `[mot d'urgence, mot d'arrêt, "[unk]"]`.
+- Filtre VAD léger devant (détection de voix) : Vosk ne décode que
+  lorsqu'il y a de la parole → économie batterie.
+- Écartés : `SpeechRecognizer` Android (pas fait pour l'écoute continue,
+  bips, coupures, souvent réseau), `HotwordDetectionService` (réservé à
+  l'assistant système), Porcupine (licence commerciale payante, mots
+  générés sur leur console → pas de mot libre choisi dans l'app).
+- Taille APK : +~40 Mo, ou modèle livré en Play Asset Delivery à la demande.
+
+### Batterie (estimations à mesurer en test terrain)
+Pas d'accès à la puce DSP basse consommation (« Ok Google ») pour une app
+tierce → processeur principal éveillé en continu à faible charge.
+- ambiance calme : ~1 à 3 %/h ; bruyante (rue, TV, conversations) : ~3 à 6 %/h ;
+- nuit de 8 h : ~10 à 25 % ; journée dehors de 12 h : ~25 à 50 %.
+Protections : mêmes règles que le relais (pause auto sous 20 %, reprise
+≥ 25 % ou en charge), option « Uniquement en charge », notification
+permanente, activation rapide pour un trajet.
+
+### Spécification proposée (à valider avec l'utilisateur)
+- **Opt-in** dans Réglages, désactivé par défaut, explication claire +
+  consentement daté stocké localement (comme le relais).
+- Mot d'urgence = **phrase de 2-3 mots rares** (pas un mot seul) ;
+  mot d'arrêt différent et non ressemblant ; stockés dans `SecureStore`.
+- **Écran de test** : prononcer la phrase 3 fois pour vérifier la
+  détection (traitement local, rien n'est enregistré).
+- **Option « mot de contrainte »** : semble arrêter l'alerte (UI de fin)
+  mais la laisse continuer en silence (cas où la victime est forcée de
+  dire le mot d'arrêt).
+- Après un arrêt vocal, l'écoute reprend automatiquement.
+- La voix est un déclencheur **en plus** du bouton S, jamais à sa place.
+- Notification « Marsel — alerte vocale active » ; nouveau mode C du
+  `MarselForegroundService`, indépendant des modes A (alerte) et B (relais).
+
+### Risques identifiés
+- Fausses alertes (TV, conversation) → SMS aux proches : phrase rare,
+  seuil de confiance, test.
+- Non-détection (stress, sac/poche, bruit) : documenter les limites.
+- **Pastille verte du micro** visible en permanence (Android 12+), non
+  masquable : un agresseur attentif peut la voir.
+- OEM (Samsung, Xiaomi, Huawei) qui tuent les services : guider vers
+  l'exclusion des optimisations de batterie.
+
+### Play Store / documentation
+- Déclaration FGS `microphone` pour l'écoute du mot d'urgence + vidéo.
+- Mention claire avant activation (écoute continue, traitement 100 %
+  local, rien enregistré ni envoyé hors alerte).
+- Politique de confidentialité, « Sécurité des données » (audio traité sur
+  l'appareil, non collecté), Fonctionnement, onboarding.
+
+### Critères de validation (test terrain)
+- app fermée, écran verrouillé, téléphone en poche : alerte déclenchée par
+  la phrase, reçue par B en moins de 15 s, positions suivies ;
+- mot d'arrêt pendant un enregistrement audio en cours : fin d'alerte
+  reçue par B ;
+- 8 h d'écoute avec TV allumée : zéro fausse alerte, consommation mesurée ;
+- reboot : notification de réactivation, aucune écoute fantôme ;
+- l'existant (bouton S, arrêt manuel, relais, timeout 20 min) inchangé.
+
 ## Confidentialité & sécurité des données — chantier différé
 
 Constat de l'audit du 22/07/2026 (auth actuelle + stockage) : l'absence de
